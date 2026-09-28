@@ -46,6 +46,7 @@ BF_TokenList *bf_scan_cmds(const char *source, size_t n) {
         }
 
         t.data = 1;
+        t.offset = 0;
         if (t.op == ']') {
             depth = 0;
             for (j = tl->len - 1; j >= 0; j--) {
@@ -73,7 +74,7 @@ BF_TokenList *bf_scan_cmds(const char *source, size_t n) {
         bf_tokenlist_append(tl, &t);
     }
 
-    t = (BF_Token){ .op = CMD_EXIT, .data = 0 };
+    t = (BF_Token){ .op = CMD_EXIT, .data = 0, .offset = 0 };
     bf_tokenlist_append(tl, &t);
 
     return tl;

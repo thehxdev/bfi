@@ -28,7 +28,7 @@ ifeq ($(SAFE), 1)
 	CFLAGS += -DSAFE_BFI=1
 endif
 
-.PHONY: all build clean
+.PHONY: all build clean test
 
 all: build
 
@@ -37,8 +37,16 @@ build: $(BIN)
 $(BIN): $(OBJ_FILES)
 	$(CC) $(LDFLAGS) -o $(BIN) $(OBJ_FILES) $(LIBS)
 
-%.o: $(SRC_DIR)/%.c
-	$(CC) $(CFLAGS) -c $<
+$(SRC_DIR)/%.o: $(SRC_DIR)/%.c
+	$(CC) $(CFLAGS) -c $< -o $@
+
+TEST_BIN := test_opt
+TEST_OBJS := $(filter-out $(SRC_DIR)/main.o, $(OBJ_FILES))
+
+test: $(OBJ_FILES) tests/test_opt.c
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $(TEST_BIN) tests/test_opt.c $(TEST_OBJS) $(LIBS)
+	./$(TEST_BIN)
+	rm -f $(TEST_BIN)
 
 clean:
-	rm -rf $(SRC_DIR)/*.o $(BIN)
+	rm -rf $(SRC_DIR)/*.o $(BIN) $(TEST_BIN)

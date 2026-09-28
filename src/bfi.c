@@ -3,6 +3,7 @@
 #include <string.h>
 #include "bfi.h"
 #include "scanner.h"
+#include "optimizer.h"
 #include "log.h"
 
 
@@ -127,6 +128,9 @@ BF_State bf_init(const char *s_path) {
         BF_LOG_ERR("Scanning BF commands failed\n", NULL);
         goto ret;
     }
+
+    /* optimize token stream */
+    bfs.tl = bf_optimize(bfs.tl);
 
     /* after scanning commands to tokens, we don't need
      * them anymore */

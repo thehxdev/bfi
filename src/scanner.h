@@ -2,6 +2,7 @@
 #define BFI_SCANNER_H
 
 #include <stddef.h> /* For size_t */
+#include <stdint.h>
 
 
 /* BF Commands:
@@ -26,11 +27,20 @@ enum BF_CMD {
     CMD_INPUT   = ',',
     CMD_JUMP_FORWARD  = '[', /* jump forward, if data pointer is zero */
     CMD_JUMP_BACK     = ']', /* jump backward, if data pointer is not zero */
+    /* High-level IR Opcodes */
+    CMD_CLEAR         = 'z', /* arr[dp] = 0 */
+    CMD_SET           = '=', /* arr[dp] = data */
+    CMD_SCAN_FWD      = 'f', /* while (arr[dp]) dp += data */
+    CMD_SCAN_BACK     = 'b', /* while (arr[dp]) dp -= data */
+    CMD_ADD_MUL       = 'm', /* arr[dp + offset] += arr[dp] * data */
 };
 
 
 typedef struct __bf_token {
-    int op, data;
+    int32_t data;
+    int16_t offset;
+    uint8_t op;
+    uint8_t _pad;
 } BF_Token;
 
 
