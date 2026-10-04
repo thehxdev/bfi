@@ -57,6 +57,11 @@ while you are in the project root directory:
 ./build/bfi 'examples/helloWorld.bf'
 ```
 
+Source is compiled to an optimized IR (offset folding, constant propagation,
+clear/multiply/scan loop recognition, dead loop removal). On x86-64 the IR is
+JIT-compiled to machine code; elsewhere a threaded interpreter runs it.
+Set `BFI_NOJIT=1` to force the interpreter.
+
 ### Compiler
 
 To compile BrainFuck source code to **x64 Assembly** (AT&T Syntax), provide source code file as first argument
