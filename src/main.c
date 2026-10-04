@@ -1,10 +1,12 @@
 #include <stdio.h>
+#include <stdlib.h>
 
 /* BFI */
 #include "bfi.h"
 #include "log.h"
 #include "interpreter.h"
 #include "compiler.h"
+#include "jit.h"
 
 
 #define BFI_VERSION "3.3.0"
@@ -28,14 +30,18 @@ int main(int argc, char *argv[]) {
     src = argv[1];
 
     bf = bf_init(src);
-    if (!bf.tl->tokens) {
+    if (!bf.tl) {
         BF_LOG_ERR("Failed to initialize BFI\n", NULL);
         err = 1;
         goto exit;
     }
 
-    if (run)
-        err = bf_execute(bf.tl->tokens);
+    if (run) {
+        /* BFI_NOJIT=1 forces the interpreter */
+        err = getenv("BFI_NOJIT") ? -1 : bf_jit_execute(bf.tl->tokens);
+        if (err < 0)
+            err = bf_execute(bf.tl->tokens);
+    }
     else if (x64asm)
         err = bf_compiler_x64gcc(bf.tl->tokens, out);
 

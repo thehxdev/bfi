@@ -1,374 +1,283 @@
 #include <stdlib.h>
-#include <stdio.h>
 #include <string.h>
 #include <assert.h>
 #include "scanner.h"
 #include "optimizer.h"
 
-#define MAX_LOOP_OFFSETS 128
+/* Abstract state of one cell, offset relative to the real data pointer.
+ * known:  value is `val`; memory is stale if `dirty`.
+ * !known: true value is memory + `val` (pending delta). */
+typedef struct {
+    int off;
+    int known;
+    uint8_t val;
+    uint8_t dirty;
+} Cell;
+
+#define MAXC 256          /* tracked cells per block */
+#define MAX_LIN 64        /* distinct cells in a linear loop */
+#define MAX_POS 8192      /* rebase pointer beyond this (int16 offsets) */
 
 typedef struct {
-    int offset;
-    int delta;
-} OffsetDelta;
+    BF_TokenList *out;
+    Cell c[MAXC];
+    int n;
+    int all_zero;   /* untracked cells are known zero (program start) */
+    int pos;        /* virtual pointer relative to real one */
+} Opt;
 
-static BF_TokenList *tokenlist_alloc(unsigned int cap) {
-    BF_TokenList *tl = malloc(sizeof(*tl));
-    assert(tl != NULL);
-    tl->len = 0;
-    tl->cap = cap > 16 ? cap : 16;
-    tl->tokens = malloc(sizeof(*tl->tokens) * tl->cap);
-    assert(tl->tokens != NULL);
-    return tl;
-}
-
-static void tokenlist_free(BF_TokenList *tl) {
-    if (tl) {
-        if (tl->tokens)
-            free(tl->tokens);
-        free(tl);
-    }
-}
-
-static void tokenlist_append(BF_TokenList *tl, const BF_Token *t) {
+static void emit(Opt *o, int op, int off, int val, int arg) {
+    BF_TokenList *tl = o->out;
     if (tl->len == tl->cap) {
-        tl->cap <<= 1;
-        tl->tokens = realloc(tl->tokens, sizeof(*tl->tokens) * tl->cap);
+        tl->cap = tl->cap ? tl->cap * 2 : 1024;
+        tl->tokens = realloc(tl->tokens, tl->cap * sizeof(*tl->tokens));
         assert(tl->tokens != NULL);
     }
-    tl->tokens[tl->len++] = *t;
+    tl->tokens[tl->len++] = (BF_Token){ .op = op, .val = val, .off = off, .arg = arg };
 }
 
-static void relink_jumps(BF_TokenList *tl) {
-    if (tl->len == 0)
+static void flush_cell(Opt *o, Cell *c) {
+    if (!c->dirty)
         return;
-
-    unsigned int *stack = malloc(sizeof(unsigned int) * tl->len);
-    assert(stack != NULL);
-    unsigned int top = 0;
-
-    for (unsigned int i = 0; i < tl->len; i++) {
-        if (tl->tokens[i].op == '[') {
-            stack[top++] = i;
-        } else if (tl->tokens[i].op == ']') {
-            if (top > 0) {
-                unsigned int j = stack[--top];
-                tl->tokens[j].data = i;
-                tl->tokens[i].data = j;
-            }
-        }
-    }
-    free(stack);
+    emit(o, c->known ? OP_SET : OP_ADD, c->off, c->val, 0);
+    c->dirty = 0;
+    if (!c->known)
+        c->val = 0;
 }
 
-/* Pass 1: Combine consecutive +/- and >/< */
-static BF_TokenList *pass_cancel_merge(BF_TokenList *in) {
-    BF_TokenList *out = tokenlist_alloc(in->len);
-    unsigned int i = 0;
-
-    while (i < in->len) {
-        int op = in->tokens[i].op;
-
-        if (op == CMD_EXIT) {
-            i++;
-            continue;
-        }
-
-        if (op == '>' || op == '<') {
-            int shift = 0;
-            while (i < in->len && (in->tokens[i].op == '>' || in->tokens[i].op == '<')) {
-                shift += (in->tokens[i].op == '>') ? in->tokens[i].data : -in->tokens[i].data;
-                i++;
-            }
-            if (shift > 0) {
-                BF_Token t = { .op = '>', .data = shift, .offset = 0 };
-                tokenlist_append(out, &t);
-            } else if (shift < 0) {
-                BF_Token t = { .op = '<', .data = -shift, .offset = 0 };
-                tokenlist_append(out, &t);
-            }
-            continue;
-        }
-
-        if (op == '+' || op == '-') {
-            int off = in->tokens[i].offset;
-            int val = 0;
-            while (i < in->len && (in->tokens[i].op == '+' || in->tokens[i].op == '-')
-                   && in->tokens[i].offset == off) {
-                int delta = (in->tokens[i].op == '+') ? in->tokens[i].data : -in->tokens[i].data;
-                val = (val + delta) % 256;
-                i++;
-            }
-            val = (val % 256 + 256) % 256;
-            if (val > 128) {
-                BF_Token t = { .op = '-', .data = 256 - val, .offset = off };
-                tokenlist_append(out, &t);
-            } else if (val > 0) {
-                BF_Token t = { .op = '+', .data = val, .offset = off };
-                tokenlist_append(out, &t);
-            }
-            continue;
-        }
-
-        tokenlist_append(out, &in->tokens[i]);
-        i++;
-    }
-
-    relink_jumps(out);
-    return out;
+static void flush_all(Opt *o) {
+    for (int i = 0; i < o->n; i++)
+        flush_cell(o, &o->c[i]);
 }
 
-/* Check if loop is a linear multiply/move loop:
- * - only +, -, >, <
- * - net pointer shift is 0
- * - net delta at offset 0 is -1
- */
-static int analyze_linear_loop(BF_TokenList *tl, unsigned int start, unsigned int end,
-                               OffsetDelta *deltas, int *num_deltas) {
-    int ptr = 0;
-    *num_deltas = 0;
+static void forget(Opt *o) {
+    o->n = 0;
+    o->all_zero = 0;
+}
 
-    for (unsigned int k = start + 1; k < end; k++) {
-        int op = tl->tokens[k].op;
-        int data = tl->tokens[k].data;
-
-        if (op == '>') {
-            ptr += data;
-        } else if (op == '<') {
-            ptr -= data;
-        } else if (op == '+' || op == '-') {
-            int d = (op == '+') ? data : -data;
-            int found = 0;
-            for (int j = 0; j < *num_deltas; j++) {
-                if (deltas[j].offset == ptr) {
-                    deltas[j].delta += d;
-                    found = 1;
-                    break;
-                }
-            }
-            if (!found) {
-                if (*num_deltas >= MAX_LOOP_OFFSETS)
-                    return 0;
-                deltas[*num_deltas].offset = ptr;
-                deltas[*num_deltas].delta = d;
-                (*num_deltas)++;
-            }
-        } else {
-            /* Any other op (nested loop, I/O) means not a linear loop */
-            return 0;
-        }
+/* make room for k new cells; may flush and drop knowledge */
+static void reserve(Opt *o, int k) {
+    if (o->n + k > MAXC) {
+        flush_all(o);
+        forget(o);
     }
+}
 
-    if (ptr != 0)
+static Cell *get(Opt *o, int off) {
+    for (int i = 0; i < o->n; i++)
+        if (o->c[i].off == off)
+            return &o->c[i];
+    reserve(o, 1);
+    Cell *c = &o->c[o->n++];
+    *c = (Cell){ .off = off, .known = o->all_zero };
+    return c;
+}
+
+static void add(Opt *o, int off, int d) {
+    Cell *c = get(o, off);
+    c->val += d;
+    c->dirty = c->known ? 1 : c->val != 0;
+}
+
+static void set(Opt *o, int off, int v) {
+    Cell *c = get(o, off);
+    c->known = 1;
+    c->val = v;
+    c->dirty = 1;
+}
+
+/* after a loop/scan: everything unknown except the current cell is 0 */
+static void after_loop(Opt *o) {
+    forget(o);
+    o->pos = 0;
+    Cell *c = get(o, 0);
+    c->known = 1;
+}
+
+/* [body] with only +-<>, balanced, odd counter step: a multiply/move loop.
+ * Iterations n solve v + n*d == 0 (mod 256), i.e. n = v * (-1/d). */
+static int linear_loop(Opt *o, const char *s, size_t i, size_t j) {
+    int offs[MAX_LIN], dl[MAX_LIN], n = 0, p = 0, d0 = 0;
+
+    for (size_t k = i + 1; k < j; k++) {
+        int d;
+        switch (s[k]) {
+        case '>': p++; continue;
+        case '<': p--; continue;
+        case '+': d = 1; break;
+        case '-': d = -1; break;
+        case '[': case ']': case '.': case ',': return 0;
+        default: continue;
+        }
+        int m = 0;
+        while (m < n && offs[m] != p)
+            m++;
+        if (m == n) {
+            if (n == MAX_LIN || p > MAX_POS || p < -MAX_POS)
+                return 0;
+            offs[n] = p;
+            dl[n++] = 0;
+        }
+        dl[m] += d;
+    }
+    if (p != 0)
+        return 0;
+    for (int m = 0; m < n; m++)
+        if (offs[m] == 0)
+            d0 = dl[m];
+    if (!(d0 & 1))
         return 0;
 
-    /* Loop counter at offset 0 must have delta == -1 */
-    int c0_delta = 0;
-    for (int j = 0; j < *num_deltas; j++) {
-        if (deltas[j].offset == 0) {
-            c0_delta = deltas[j].delta;
-            break;
+    uint8_t inv = 1;
+    while ((uint8_t)(inv * d0) != 1)
+        inv++;
+    uint8_t mul = -inv;
+
+    reserve(o, n + 1);
+    Cell *src = get(o, o->pos);
+    if (src->known) {
+        uint8_t cnt = src->val * mul;
+        for (int m = 0; m < n; m++)
+            if (offs[m] != 0)
+                add(o, o->pos + offs[m], (uint8_t)(cnt * dl[m]));
+    } else {
+        uint8_t e = src->val; /* pending delta folds into targets */
+        for (int m = 0; m < n; m++) {
+            uint8_t f = mul * dl[m];
+            if (offs[m] == 0 || f == 0)
+                continue;
+            Cell *t = get(o, o->pos + offs[m]);
+            if (t->known) {
+                flush_cell(o, t);
+                t->known = 0;
+                t->val = 0;
+            }
+            emit(o, OP_MUL, t->off, f, o->pos);
+            t->val += e * f;
+            t->dirty = t->val != 0;
         }
     }
-
-    /* Modulo 256 check: delta of -1 or 255 */
-    if ((c0_delta % 256 + 256) % 256 != 255)
-        return 0;
-
+    set(o, o->pos, 0);
     return 1;
 }
 
-/* Pass 2: Idiom recognition (clear, scan, linear move/mul) and dead loops */
-static BF_TokenList *pass_idioms(BF_TokenList *in) {
-    BF_TokenList *out = tokenlist_alloc(in->len);
-    unsigned int i = 0;
+/* [>>], [<], ...: body is only pointer moves with nonzero net */
+static int scan_loop(Opt *o, const char *s, size_t i, size_t j) {
+    int p = 0;
+    for (size_t k = i + 1; k < j; k++) {
+        switch (s[k]) {
+        case '>': p++; break;
+        case '<': p--; break;
+        case '+': case '-': case '[': case ']': case '.': case ',': return 0;
+        }
+    }
+    if (p == 0)
+        return 0;
+    flush_all(o);
+    emit(o, OP_SCAN, o->pos, 0, p);
+    after_loop(o);
+    return 1;
+}
 
-    while (i < in->len) {
-        BF_Token t = in->tokens[i];
+BF_TokenList *bf_optimize(const char *s, size_t len) {
+    size_t *match = malloc(sizeof(*match) * (len + 1));
+    size_t *stack = malloc(sizeof(*stack) * (len + 1));
+    assert(match && stack);
+    size_t top = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] == '[')
+            stack[top++] = i;
+        else if (s[i] == ']') {
+            assert(top > 0 && "unbalanced brackets");
+            size_t k = stack[--top];
+            match[k] = i;
+            match[i] = k;
+        }
+    }
+    assert(top == 0 && "unbalanced brackets");
 
-        if (t.op == '[') {
-            unsigned int match = (unsigned int)t.data;
-            unsigned int loop_len = match - i - 1;
+    Opt *o = calloc(1, sizeof(*o));
+    assert(o != NULL);
+    o->out = calloc(1, sizeof(*o->out));
+    assert(o->out != NULL);
+    o->all_zero = 1;
 
-            /* Check dead loop: if previous token was CMD_CLEAR or another ']' with no movement */
-            if (out->len > 0) {
-                int prev_op = out->tokens[out->len - 1].op;
-                if (prev_op == CMD_CLEAR) {
-                    /* Cell is zero, skip loop entirely */
-                    i = match + 1;
-                    continue;
-                }
+    for (size_t i = 0; i < len; i++) {
+        switch (s[i]) {
+        case '+': add(o, o->pos, 1); break;
+        case '-': add(o, o->pos, -1); break;
+        case '>':
+        case '<':
+            o->pos += s[i] == '>' ? 1 : -1;
+            if (o->pos > MAX_POS || o->pos < -MAX_POS) {
+                flush_all(o);
+                emit(o, OP_MOVE, 0, 0, o->pos);
+                forget(o);
+                o->pos = 0;
+            }
+            break;
+
+        case '.': {
+            int k = 1;
+            while (i + 1 < len && s[i + 1] == '.')
+                k++, i++;
+            flush_cell(o, get(o, o->pos));
+            emit(o, OP_OUT, o->pos, 0, k);
+            break;
+        }
+
+        case ',': {
+            int k = 1;
+            while (i + 1 < len && s[i + 1] == ',')
+                k++, i++;
+            Cell *c = get(o, o->pos);
+            *c = (Cell){ .off = o->pos };
+            emit(o, OP_IN, o->pos, 0, k);
+            break;
+        }
+
+        case '[': {
+            size_t j = match[i];
+            Cell *c = get(o, o->pos);
+            if (c->known && c->val == 0) { /* dead loop */
+                i = j;
+                break;
+            }
+            if (linear_loop(o, s, i, j) || scan_loop(o, s, i, j)) {
+                i = j;
+                break;
+            }
+            flush_all(o);
+            stack[top++] = o->out->len;
+            emit(o, OP_JZ, o->pos, 0, 0);
+            forget(o);
+            o->pos = 0;
+            break;
+        }
+
+        case ']': {
+            size_t jz = stack[--top];
+            flush_all(o);
+            Cell *c = get(o, o->pos);
+            if (c->known && c->val == 0) {
+                /* body always ends on zero: it is an `if`, no back-jump */
+                if (o->pos)
+                    emit(o, OP_MOVE, 0, 0, o->pos);
             } else {
-                /* Program start: tape is zero, skip initial loop */
-                i = match + 1;
-                continue;
+                emit(o, OP_JNZ, o->pos, 0, jz + 1);
             }
-
-            /* Clear loop: [-] or [+] */
-            if (loop_len == 1) {
-                BF_Token inner = in->tokens[i + 1];
-                if ((inner.op == '-' || inner.op == '+') && (inner.data % 2 != 0)) {
-                    BF_Token clear_tok = { .op = CMD_CLEAR, .data = 0, .offset = 0 };
-                    tokenlist_append(out, &clear_tok);
-                    i = match + 1;
-                    continue;
-                }
-                if (inner.op == '>') {
-                    BF_Token scan_tok = { .op = CMD_SCAN_FWD, .data = inner.data, .offset = 0 };
-                    tokenlist_append(out, &scan_tok);
-                    i = match + 1;
-                    continue;
-                }
-                if (inner.op == '<') {
-                    BF_Token scan_tok = { .op = CMD_SCAN_BACK, .data = inner.data, .offset = 0 };
-                    tokenlist_append(out, &scan_tok);
-                    i = match + 1;
-                    continue;
-                }
-            }
-
-            /* Linear multiply/move loop */
-            OffsetDelta deltas[MAX_LOOP_OFFSETS];
-            int num_deltas = 0;
-            if (analyze_linear_loop(in, i, match, deltas, &num_deltas)) {
-                for (int j = 0; j < num_deltas; j++) {
-                    if (deltas[j].offset != 0 && deltas[j].delta != 0) {
-                        BF_Token mul_tok = {
-                            .op = CMD_ADD_MUL,
-                            .data = deltas[j].delta,
-                            .offset = deltas[j].offset
-                        };
-                        tokenlist_append(out, &mul_tok);
-                    }
-                }
-                BF_Token clear_tok = { .op = CMD_CLEAR, .data = 0, .offset = 0 };
-                tokenlist_append(out, &clear_tok);
-                i = match + 1;
-                continue;
-            }
+            o->out->tokens[jz].arg = o->out->len;
+            after_loop(o);
+            break;
         }
-
-        tokenlist_append(out, &t);
-        i++;
-    }
-
-    relink_jumps(out);
-    return out;
-}
-
-/* Pass 3: Constant folding: CMD_CLEAR + (+) -> CMD_SET */
-static BF_TokenList *pass_fold_constants(BF_TokenList *in) {
-    BF_TokenList *out = tokenlist_alloc(in->len);
-    unsigned int i = 0;
-
-    while (i < in->len) {
-        BF_Token t = in->tokens[i];
-
-        if (t.op == CMD_CLEAR && (i + 1 < in->len)) {
-            BF_Token next = in->tokens[i + 1];
-            if (next.offset == t.offset) {
-                if (next.op == '+') {
-                    BF_Token set_tok = { .op = CMD_SET, .data = (next.data % 256), .offset = t.offset };
-                    tokenlist_append(out, &set_tok);
-                    i += 2;
-                    continue;
-                } else if (next.op == '-') {
-                    int val = (256 - (next.data % 256)) % 256;
-                    BF_Token set_tok = { .op = CMD_SET, .data = val, .offset = t.offset };
-                    tokenlist_append(out, &set_tok);
-                    i += 2;
-                    continue;
-                } else if (next.op == CMD_CLEAR) {
-                    /* Redundant clear */
-                    i++;
-                    continue;
-                }
-            }
         }
-
-        tokenlist_append(out, &t);
-        i++;
     }
+    /* pending stores at exit are unobservable: drop them */
+    emit(o, OP_END, 0, 0, 0);
 
-    relink_jumps(out);
-    return out;
-}
-
-/* Pass 4: Balanced shift folding: > N ... < N (or < N ... > N) around simple operations */
-static BF_TokenList *pass_fold_balanced_shifts(BF_TokenList *in) {
-    BF_TokenList *out = tokenlist_alloc(in->len);
-    unsigned int i = 0;
-
-    while (i < in->len) {
-        BF_Token t = in->tokens[i];
-
-        if ((t.op == '>' || t.op == '<') && (i + 2 < in->len)) {
-            int opposite = (t.op == '>') ? '<' : '>';
-            int shift = (t.op == '>') ? t.data : -t.data;
-            unsigned int k = i + 1;
-            int valid = 1;
-
-            while (k < in->len) {
-                int op = in->tokens[k].op;
-                if (op == opposite && in->tokens[k].data == t.data) {
-                    /* Found matching opposite shift */
-                    break;
-                }
-                if (op != '+' && op != '-' && op != CMD_CLEAR && op != CMD_SET) {
-                    valid = 0;
-                    break;
-                }
-                k++;
-            }
-
-            if (valid && k < in->len && k > i + 1) {
-                /* Balanced shift found: emit inner tokens with adjusted offset */
-                for (unsigned int m = i + 1; m < k; m++) {
-                    BF_Token inner = in->tokens[m];
-                    inner.offset += shift;
-                    tokenlist_append(out, &inner);
-                }
-                i = k + 1;
-                continue;
-            }
-        }
-
-        tokenlist_append(out, &t);
-        i++;
-    }
-
-    relink_jumps(out);
-    return out;
-}
-
-BF_TokenList *bf_optimize(BF_TokenList *tl) {
-    if (!tl || tl->len == 0)
-        return tl;
-
-    BF_TokenList *curr = tl;
-
-    /* Multi-pass pipeline */
-    for (int iter = 0; iter < 2; iter++) {
-        BF_TokenList *p1 = pass_cancel_merge(curr);
-        if (curr != tl)
-            tokenlist_free(curr);
-
-        BF_TokenList *p2 = pass_idioms(p1);
-        tokenlist_free(p1);
-
-        BF_TokenList *p3 = pass_fold_constants(p2);
-        tokenlist_free(p2);
-
-        BF_TokenList *p4 = pass_fold_balanced_shifts(p3);
-        tokenlist_free(p3);
-
-        curr = p4;
-    }
-
-    /* Final pass: ensure CMD_EXIT is present */
-    BF_Token exit_tok = { .op = CMD_EXIT, .data = 0, .offset = 0 };
-    tokenlist_append(curr, &exit_tok);
-    relink_jumps(curr);
-
-    return curr;
+    BF_TokenList *tl = o->out;
+    free(o);
+    free(match);
+    free(stack);
+    return tl;
 }

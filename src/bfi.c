@@ -2,7 +2,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include "bfi.h"
-#include "scanner.h"
 #include "optimizer.h"
 #include "log.h"
 
@@ -11,7 +10,7 @@
  * To keep things simple, I'm not implemented a dynamic array.
  * Just count commands and allocate a static array to store them. */
 static size_t __bf_source_file_cmds_count(FILE *fp) {
-    char ch;
+    int ch;
     size_t count = 0;
     if (!fp)
         return 0;
@@ -41,7 +40,7 @@ static size_t __bf_source_file_cmds_count(FILE *fp) {
  * Then write the commands to `**buff` and length of commands
  * to `*len` */
 static int bf_read_source_file(char **buff, size_t *len, const char *path) {
-    char ch;
+    int ch;
     size_t i = 0;
     int err = 0;
     FILE *fp = fopen(path, "rb");
@@ -122,15 +121,8 @@ BF_State bf_init(const char *s_path) {
     if (err)
         goto ret;
 
-    /* tokenize the commands */
-    bfs.tl = bf_scan_cmds(bfs.cmds, bfs.cmds_c);
-    if (!bfs.tl->tokens) {
-        BF_LOG_ERR("Scanning BF commands failed\n", NULL);
-        goto ret;
-    }
-
-    /* optimize token stream */
-    bfs.tl = bf_optimize(bfs.tl);
+    /* compile commands to optimized IR */
+    bfs.tl = bf_optimize(bfs.cmds, bfs.cmds_c);
 
     /* after scanning commands to tokens, we don't need
      * them anymore */

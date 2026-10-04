@@ -19,7 +19,11 @@ endif
 
 ifeq ($(OPTIMIZE), 1)
 	CFLAGS += -O3 -DNDEBUG -march=native
-	LDFLAGS += -fuse-ld=lld -flto -fno-asynchronous-unwind-tables -fcf-protection=none -Wl,-O3,-q
+	CFLAGS += -flto
+	LDFLAGS += -flto -O3 -march=native
+	ifneq ($(shell command -v $(LD)),)
+		LDFLAGS += -fuse-ld=lld -fno-asynchronous-unwind-tables -fcf-protection=none -Wl,-O3,-q
+	endif
 else
 	CFLAGS += -Og -g3
 endif

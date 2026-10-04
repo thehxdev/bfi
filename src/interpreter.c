@@ -1,200 +1,110 @@
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 /* BFI */
 #include "scanner.h"
 #include "interpreter.h"
 
-/* Capacity of BrainFuck data array */
-#define BF_ARR_CAP (0x10000)
+/* ponytail: fixed tape with a guard margin on the left for programs that
+ * dip below cell 0 briefly; no bounds checks. */
+#define TAPE_LEFT  (1 << 16)
+#define TAPE_RIGHT (1 << 22)
 
-/* execute BF commands */
-int bf_execute(BF_Token *tlp) {
-    unsigned int ip = 0, dp = 0;
-    unsigned char arr[BF_ARR_CAP] = { 0 };
+unsigned char *bf_tape_alloc(void) {
+    unsigned char *t = calloc(TAPE_LEFT + TAPE_RIGHT, 1);
+    return t ? t + TAPE_LEFT : NULL;
+}
 
-#if defined(__GNUC__) || defined(__clang__)
-    static const void * const dispatch_table[256] = {
-        [CMD_EXIT] = &&do_exit,
-        ['>'] = &&do_inc_dp,
-        ['<'] = &&do_dec_dp,
-        ['+'] = &&do_inc_val,
-        ['-'] = &&do_dec_val,
-        ['.'] = &&do_output,
-        [','] = &&do_input,
-        ['['] = &&do_jump_fwd,
-        [']'] = &&do_jump_back,
-        [CMD_CLEAR] = &&do_clear,
-        [CMD_SET] = &&do_set,
-        [CMD_SCAN_FWD] = &&do_scan_fwd,
-        [CMD_SCAN_BACK] = &&do_scan_back,
-        [CMD_ADD_MUL] = &&do_add_mul,
+void bf_tape_free(unsigned char *t) {
+    free(t - TAPE_LEFT);
+}
+
+/* Direct-threaded interpreter: each token's op is replaced by the label
+ * address of its handler, so dispatch is one indirect jump. */
+typedef struct {
+    const void *h;
+    int32_t off;
+    int32_t arg;
+    uint8_t val;
+} VMOp;
+
+int bf_execute(const BF_Token *tk) {
+    static const void *const labels[OP_COUNT] = {
+        [OP_END] = &&do_end, [OP_ADD] = &&do_add, [OP_SET] = &&do_set,
+        [OP_MUL] = &&do_mul, [OP_MOVE] = &&do_move, [OP_OUT] = &&do_out,
+        [OP_IN] = &&do_in, [OP_JZ] = &&do_jz, [OP_JNZ] = &&do_jnz,
+        [OP_SCAN] = &&do_scan,
     };
+    size_t n = 0;
+    while (tk[n].op != OP_END)
+        n++;
+    n++;
 
-    #define DISPATCH() goto *dispatch_table[tlp[ip].op]
+    VMOp *prog = malloc(n * sizeof(*prog));
+    unsigned char *tape = bf_tape_alloc();
+    if (!prog || !tape) {
+        free(prog);
+        return 1;
+    }
+    for (size_t i = 0; i < n; i++)
+        prog[i] = (VMOp){ labels[tk[i].op], tk[i].off, tk[i].arg, tk[i].val };
 
-    DISPATCH();
+    const VMOp *ip = prog;
+    unsigned char *dp = tape;
+#define NEXT() goto *(++ip)->h
+    goto *ip->h;
 
-do_inc_dp:
-    dp += tlp[ip].data;
-    ip++;
-    DISPATCH();
-
-do_dec_dp:
-    dp -= tlp[ip].data;
-    ip++;
-    DISPATCH();
-
-do_inc_val:
-    arr[dp + tlp[ip].offset] += tlp[ip].data;
-    ip++;
-    DISPATCH();
-
-do_dec_val:
-    arr[dp + tlp[ip].offset] -= tlp[ip].data;
-    ip++;
-    DISPATCH();
-
-do_jump_fwd:
-    if (arr[dp] == 0)
-        ip = tlp[ip].data;
-    ip++;
-    DISPATCH();
-
-do_jump_back:
-    if (arr[dp] != 0)
-        ip = tlp[ip].data;
-    ip++;
-    DISPATCH();
-
-do_output:
-    for (int i = 0; i < tlp[ip].data; i++)
-        putchar(arr[dp]);
-    ip++;
-    DISPATCH();
-
-do_input:
-    for (int i = 0; i < tlp[ip].data; i++)
-        arr[dp] = getchar();
-    ip++;
-    DISPATCH();
-
-do_clear:
-    arr[dp + tlp[ip].offset] = 0;
-    ip++;
-    DISPATCH();
-
+do_add:
+    dp[ip->off] += ip->val;
+    NEXT();
 do_set:
-    arr[dp + tlp[ip].offset] = (unsigned char)tlp[ip].data;
-    ip++;
-    DISPATCH();
-
-do_scan_fwd:
-    while (arr[dp])
-        dp += tlp[ip].data;
-    ip++;
-    DISPATCH();
-
-do_scan_back:
-    while (arr[dp])
-        dp -= tlp[ip].data;
-    ip++;
-    DISPATCH();
-
-do_add_mul:
-    {
-        unsigned char v = arr[dp];
-        if (v) {
-            int32_t f = tlp[ip].data;
-            int16_t off = tlp[ip].offset;
-            if (f == 1)
-                arr[dp + off] += v;
-            else if (f == -1)
-                arr[dp + off] -= v;
-            else
-                arr[dp + off] += (unsigned char)(v * f);
-        }
+    dp[ip->off] = ip->val;
+    NEXT();
+do_mul:
+    dp[ip->off] += dp[ip->arg] * ip->val;
+    NEXT();
+do_move:
+    dp += ip->arg;
+    NEXT();
+do_out:
+    for (int i = 0; i < ip->arg; i++)
+        putchar(dp[ip->off]);
+    NEXT();
+do_in:
+    for (int i = 0; i < ip->arg; i++)
+        dp[ip->off] = getchar();
+    NEXT();
+do_jz:
+    dp += ip->off;
+    if (!*dp) {
+        ip = prog + ip->arg;
+        goto *ip->h;
     }
-    ip++;
-    DISPATCH();
-
-do_exit:
+    NEXT();
+do_jnz:
+    dp += ip->off;
+    if (*dp) {
+        ip = prog + ip->arg;
+        goto *ip->h;
+    }
+    NEXT();
+do_scan:
+    dp += ip->off;
+    if (ip->arg == 1) {
+        dp = memchr(dp, 0, (size_t)(tape + TAPE_RIGHT - dp));
+    } else if (ip->arg == -1) {
+        while (*dp)
+            dp--;
+    } else {
+        while (*dp)
+            dp += ip->arg;
+    }
+    NEXT();
+do_end:
+    fflush(stdout);
+    free(prog);
+    bf_tape_free(tape);
     return 0;
-
-#else
-    BF_Token t;
-    while (1) {
-        t = tlp[ip];
-        switch (t.op) {
-            case '>':
-                dp += t.data; break;
-
-            case '<':
-                dp -= t.data; break;
-
-            case '+':
-                arr[dp + t.offset] += t.data; break;
-
-            case '-':
-                arr[dp + t.offset] -= t.data; break;
-
-            case '[':
-                if (arr[dp] == 0)
-                    ip = t.data;
-                break;
-
-            case ']':
-                if (arr[dp] != 0)
-                    ip = t.data;
-                break;
-
-            case '.':
-                while (t.data--)
-                    putchar(arr[dp]);
-                break;
-
-            case ',':
-                while (t.data--)
-                    arr[dp] = getchar();
-                break;
-
-            case CMD_EXIT:
-                return 0;
-
-            case CMD_CLEAR:
-                arr[dp + t.offset] = 0;
-                break;
-
-            case CMD_SET:
-                arr[dp + t.offset] = (unsigned char)t.data;
-                break;
-
-            case CMD_SCAN_FWD:
-                while (arr[dp])
-                    dp += t.data;
-                break;
-
-            case CMD_SCAN_BACK:
-                while (arr[dp])
-                    dp -= t.data;
-                break;
-
-            case CMD_ADD_MUL: {
-                unsigned char v = arr[dp];
-                if (v) {
-                    int32_t f = t.data;
-                    int16_t off = t.offset;
-                    if (f == 1)
-                        arr[dp + off] += v;
-                    else if (f == -1)
-                        arr[dp + off] -= v;
-                    else
-                        arr[dp + off] += (unsigned char)(v * f);
-                }
-                break;
-            }
-        }
-
-        ip++;
-    }
-#endif
+#undef NEXT
 }
